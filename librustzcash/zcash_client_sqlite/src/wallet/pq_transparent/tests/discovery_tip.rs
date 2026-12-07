@@ -36,6 +36,10 @@ struct Index {
     info_calls: usize,
     tip_calls: usize,
     history_ends: Vec<BlockId>,
+    /// The tip that a history request moves the index to, if any.
+    arrival: Option<BlockId>,
+    /// The transactions the index returns, each with the commitment of the receiver it pays.
+    payments: Vec<(Vec<u8>, RawTransaction)>,
 }
 
 #[derive(Clone)]
@@ -124,11 +128,19 @@ impl ServerStreamingService<PqReceiverHistoryRequest> for History {
         let mut index = self.0.0.lock().unwrap();
         let end = req.range.unwrap().end.unwrap();
         index.history_ends.push(end);
-        // A block arrives on top of the requested one, which stays on the chain.
-        index.tip = block(TIP + 1, 8);
+        if let Some(arrival) = index.arrival.clone() {
+            index.tip = arrival;
+        }
+        let commitment = req.receiver.unwrap().commitment;
+        let paid: Vec<_> = index
+            .payments
+            .iter()
+            .filter(|(to, _)| *to == commitment)
+            .map(|(_, raw)| Ok(raw.clone()))
+            .collect();
         Box::pin(async {
             Ok(Response::new(
-                Box::pin(tokio_stream::empty()) as Self::ResponseStream
+                Box::pin(tokio_stream::iter(paid)) as Self::ResponseStream
             ))
         })
     }
@@ -160,6 +172,9 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
         info_calls: 0,
         tip_calls: 0,
         history_ends: vec![],
+        // A block arrives on top of the requested one, which stays on the chain.
+        arrival: Some(block(TIP + 1, 8)),
+        payments: vec![],
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -196,4 +211,127 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     let target = BlockHeight::from(TIP + 1);
     assert!(checked_discovery(&db.conn, id, &network, target, &block(TIP, 7)).is_ok());
     assert!(checked_discovery(&db.conn, id, &network, target, &block(TIP + 1, 8)).is_err());
+}
+
+// wallet-testing-53: zips#45 settlement-1. A sync at the index's tip T before the wallet has
+// scanned any block cannot settle the coinbase payment to key 8. Once the wallet has scanned
+// the linked chain from the payment's block to T, a sync at the same T must settle it:
+// highest_settled is at least 8, and the window ends at 8 + 1 + 10 = 19.
+#[tokio::test]
+async fn a_sync_after_the_chain_is_scanned_settles_a_payment_read_before() {
+    const MINED: u32 = 12;
+    let top = MINED + PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+    let hash = |height: u32| {
+        let mut hash = [0xa; 32];
+        hash[..4].copy_from_slice(&height.to_le_bytes());
+        hash
+    };
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng())
+        .unwrap()
+        .with_transparent_ledger_mode(TransparentLedgerMode::Public);
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db.create_account("PQ", &seed, &birthday, None).unwrap();
+    db.update_chain_tip(top.into()).unwrap();
+    let mut signer = SeedPqSigner::new(&seed, &network, (top + 1).into()).unwrap();
+    db.provision_pq_transparent_keys(
+        account,
+        &mut signer,
+        PqKeyIndex::ZERO..PqPoolState::new().discovery_end(),
+    )
+    .unwrap();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+
+    // The index server, not the database, holds the payment.
+    let txid = index_payment(&db.conn, id, 8, 1_000_000_000, MINED.into(), true);
+    let (commitment, raw): (Vec<u8>, Vec<u8>) = db
+        .conn
+        .query_row(
+            "SELECT k.commitment, t.raw FROM pq_transparent_keys k
+             JOIN pq_transparent_transactions t ON t.account_id = k.account_id
+             AND t.key_index = k.key_index
+             WHERE k.account_id = ?1 AND k.key_index = 8 AND t.txid = ?2",
+            params![id, txid.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    db.conn
+        .execute_batch(
+            "DELETE FROM pq_transparent_receipts; DELETE FROM pq_transparent_transactions;",
+        )
+        .unwrap();
+
+    let tip = BlockId {
+        height: top.into(),
+        hash: hash(top).to_vec(),
+    };
+    let index = Arc::new(Mutex::new(Index {
+        tip: tip.clone(),
+        info_calls: 0,
+        tip_calls: 0,
+        history_ends: vec![],
+        arrival: None,
+        payments: vec![(
+            commitment,
+            RawTransaction {
+                data: raw,
+                height: MINED.into(),
+            },
+        )],
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        Server(index.clone()),
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
+    ));
+    let mut client = CompactTxStreamerClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    db.sync_pq_transparent_account(&mut client, account)
+        .await
+        .unwrap();
+    let pool = load_pool(&db.conn, id, network.network_type()).unwrap();
+    assert_eq!(pool.highest_used(), Some(PqKeyIndex::new(8).unwrap()));
+    assert_eq!(
+        pool.highest_settled(),
+        None,
+        "settled before any block was scanned"
+    );
+
+    // The wallet scans every block from the payment's to T, each naming the one below.
+    {
+        let tx = db.conn.unchecked_transaction().unwrap();
+        for height in MINED..=top {
+            tx.execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, 0, x'00')",
+                params![height, hash(height)],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)",
+                params![height, hash(height - 1)],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // The scanned chain now meets the rule on its own.
+    assert_eq!(settlement(&db.conn, &tip, MINED.into()).unwrap(), Ok(()));
+
+    db.sync_pq_transparent_account(&mut client, account)
+        .await
+        .unwrap();
+    let pool = load_pool(&db.conn, id, network.network_type()).unwrap();
+    assert!(
+        pool.highest_settled() >= Some(PqKeyIndex::new(8).unwrap()),
+        "a sync at T after the chain was scanned left highest_settled at {:?}",
+        pool.highest_settled()
+    );
+    assert_eq!(pool.discovery_end().index(), 19);
 }
