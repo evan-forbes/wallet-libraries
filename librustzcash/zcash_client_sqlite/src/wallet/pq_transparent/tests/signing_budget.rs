@@ -508,3 +508,194 @@ fn a_second_request_waits_for_the_first_charge_to_commit() {
     ));
     assert_eq!(charged(&db.conn, 0), 1);
 }
+
+/// The signatures that each PQ input of `envelope` carries.
+fn signatures(envelope: &[u8]) -> Vec<Option<Vec<u8>>> {
+    Pczt::parse(envelope, &network(), 12.into())
+        .unwrap()
+        .pq_transparent()
+        .inputs()
+        .iter()
+        .map(|input| input.signature().map(<[u8]>::to_vec))
+        .collect()
+}
+
+// wallet-testing-26: zips#45 "Counting" ("a wallet that cannot read or update the count MUST
+// NOT sign"). With the store read-only, or the key unknown, signing makes no signer call,
+// leaves every count unchanged and returns a `Wallet` or `UnknownKey` error.
+#[test]
+fn an_unwritable_count_or_an_unknown_key_signs_nothing() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
+    let mut signer = Observed::new(&seed, &file);
+    let (_, envelope) = propose(&mut db, account, &tip, 1);
+    db.conn.execute_batch("PRAGMA query_only = ON").unwrap();
+    assert!(matches!(
+        sign(&mut db, &mut signer, &envelope, &funding, None),
+        Err(PqSigningError::Wallet(_))
+    ));
+    db.conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_keys SET public_key = zeroblob(40) WHERE key_index = 0",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        sign(&mut db, &mut signer, &envelope, &funding, None),
+        Err(PqSigningError::UnknownKey)
+    ));
+    assert!(signer.calls.is_empty());
+    assert_eq!(charged(&db.conn, 0), 0);
+}
+
+// wallet-testing-28: zips#45 "Counting" (a wallet MUST NOT lower a count) and "Copies and
+// restores" (a kept database is the same copy). Deleting the account and importing the
+// same seed into the same database keeps key 3's count.
+#[test]
+fn deleting_and_reimporting_an_account_keeps_its_counts() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 4);
+    let mut signer = Observed::new(&seed, &file);
+    let (_, envelope) = propose(&mut db, account, &tip, 1);
+    sign(&mut db, &mut signer, &envelope, &funding, Some(3)).unwrap();
+    assert_eq!(charged(&db.conn, 3), 1);
+    let key = public_key(&db.conn, 3);
+
+    db.delete_account(account).unwrap();
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (reimported, _) = db
+        .import_account_hd("Budget", &seed, zip32::AccountId::ZERO, &birthday, None)
+        .unwrap();
+    let mut provisioner = SeedPqSigner::new(&seed, &network(), 12.into()).unwrap();
+    db.provision_pq_transparent_keys(
+        zcash_client_backend::data_api::Account::id(&reimported),
+        &mut provisioner,
+        PqKeyIndex::ZERO..PqKeyIndex::new(PQ_KEY_WINDOW).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(public_key(&db.conn, 3), key);
+    assert!(
+        charged(&db.conn, 3) >= 1,
+        "the reimported key 3 starts its count again at {}",
+        charged(&db.conn, 3)
+    );
+}
+
+// wallet-testing-30: zips#45 "Saved replies". An unchanged retry of a completed signature,
+// for the same public key and M through a re-parsed request, returns the saved bytes with
+// no signer call and no new charge.
+#[test]
+fn an_unchanged_retry_returns_the_saved_signature() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
+    let mut signer = Observed::new(&seed, &file);
+    let (_, envelope) = propose(&mut db, account, &tip, 1);
+    let (first, digests) = sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    let (again, digests_again) = sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    assert_eq!(digests, digests_again, "the retry has the same M");
+    assert_eq!(signer.calls, [(0, 1)], "the retry computed again");
+    assert_eq!(charged(&db.conn, 0), 1);
+    assert_eq!(signatures(&again), signatures(&first));
+}
+
+// wallet-testing-33: zips#45 "Counting" for an all-or-nothing batch. A request whose second
+// input's key has no unit left is refused before any input signs, with
+// `ShareExhausted { 131072, 131072 }`, no signer call, unchanged counts and no signature.
+#[test]
+fn a_batch_with_an_exhausted_key_signs_no_input() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 2);
+    let share = PqProfile::Regular.copy_share();
+    let mut signer = Observed::new(&seed, &file);
+    let (_, envelope) = propose(&mut db, account, &tip, 1);
+    let order: Vec<u32> = Pczt::parse(&envelope, &network(), 12.into())
+        .unwrap()
+        .pq_transparent()
+        .inputs()
+        .iter()
+        .map(|input| {
+            (0..2)
+                .find(|&index| input.body()[1..41] == public_key(&db.conn, index)[..])
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(order.len(), 2);
+    set_charged(&db.conn, order[1], share);
+    let target = wallet::chain_tip_height(&db.conn).unwrap().unwrap() + 1;
+    let mut pczt = Pczt::parse(&envelope, &network(), target).unwrap();
+    let result = pczt.sign_bonsai(&funding, |request| {
+        db.sign_pq_transparent_input(&mut signer, request).map(Some)
+    });
+    assert!(matches!(
+        result,
+        Err(BonsaiSigningError::Signing(SignerError::Signer(
+            PqSigningError::ShareExhausted { charged, share: s }
+        ))) if charged == share && s == share
+    ));
+    assert_eq!(signer.calls, [], "an input signed before the refusal");
+    assert_eq!(
+        (charged(&db.conn, order[0]), charged(&db.conn, order[1])),
+        (0, share)
+    );
+    assert!(signatures(&pczt.serialize()).iter().all(Option::is_none));
+}
+
+// wallet-testing-35: zips#45 "Exit reserve" (SHOULD). A key with no unit left is not issued
+// as a receiver and does not receive change.
+#[test]
+fn an_exhausted_key_is_not_issued_and_gets_no_change() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, _, tip) = wallet(&file, &seed, 1);
+    let share = PqProfile::Regular.copy_share();
+    for index in 1..PQ_KEY_WINDOW {
+        if index != 5 {
+            set_charged(&db.conn, index, share);
+        }
+    }
+    let exhausted: Vec<Vec<u8>> = (1..PQ_KEY_WINDOW)
+        .filter(|&index| index != 5)
+        .map(|index| public_key(&db.conn, index))
+        .collect();
+    let (_, quote) = db
+        .propose_pq_transparent_spend(
+            account,
+            &tip,
+            vec![],
+            &Destination::Legacy {
+                network: network().network_type(),
+                address: TransparentAddress::PublicKeyHash([1; 20]),
+            },
+            PaymentAmount::Exact(zcash_protocol::value::Zatoshis::const_from_u64(100_000)),
+            crate::wallet::pq_transparent::one_confirmation(),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+    let change = quote
+        .pczt
+        .pq_transparent()
+        .outputs()
+        .iter()
+        .find_map(|output| output.key_origin())
+        .unwrap()
+        .key_index();
+    assert_eq!(change, 5, "change went to an exhausted key {change}");
+    let issued = db.issue_pq_transparent_receiver(account).unwrap();
+    if let IssuedReceiver::Fresh(address) | IssuedReceiver::Reused(address) = issued {
+        let address = zcash_keys::address::UnifiedAddress::decode(&network(), &address).unwrap();
+        let (_, commitment) = address.pq_transparent().unwrap();
+        for key in &exhausted {
+            let mut body = vec![0x28];
+            body.extend_from_slice(key);
+            body.push(0xba);
+            let issued_exhausted: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&body).into();
+            assert_ne!(commitment, &issued_exhausted, "an exhausted key was issued");
+        }
+    }
+}
