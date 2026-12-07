@@ -461,7 +461,7 @@ fn a_substituted_shielding_recipient_gets_no_signature() {
 #[derive(Debug)]
 enum Route {
     /// Common's checked Signer refused the request.
-    Checked(BonsaiSigningError<Infallible>),
+    Checked,
     /// The request is not the transaction that the wallet quoted.
     Quote,
     /// Common refused a signature that the device returned.
@@ -578,7 +578,7 @@ impl Many {
             .checked_bonsai_signer(&self.funding, |origin, parameters| {
                 Ok(keys.public_key(origin, parameters))
             })
-            .map_err(Route::Checked)
+            .map_err(|_: BonsaiSigningError<Infallible>| Route::Checked)
             .and_then(|checked| {
                 if !approved {
                     return Err(Route::Quote);
