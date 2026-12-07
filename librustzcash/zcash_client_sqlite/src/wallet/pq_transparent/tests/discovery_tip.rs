@@ -654,6 +654,33 @@ mod scheduled {
         });
     }
 
+    /// A template wallet: one account from the seed `[42; 32]`, before any key exists.
+    fn template(file: &tempfile::NamedTempFile, seed: &SecretVec<u8>) -> AccountUuid {
+        let mut db = open(file.path());
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        db.create_account("PQ", seed, &birthday, None).unwrap().0
+    }
+
+    // wallet-testing-62, negative control of zips#45 settlement-3: key 0 is paid, the wallet
+    // issues eleven more receivers, and a reorganization drops the payment. A pool that
+    // moved the window on the unsettled payment would have issued key 10, which the restore
+    // does not watch.
+    #[test]
+    #[ignore = "scheduled tier (pq-transparent-scheduled workflow): restores a wallet after every step"]
+    fn a_payment_dropped_by_a_reorganization_leaves_no_unwatched_receiver() {
+        let seed = SecretVec::new(vec![42; 32]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let account = template(&file, &seed);
+        let steps: Vec<Step> = [Step::Issue, Step::Pay(0)]
+            .into_iter()
+            .chain(std::iter::repeat_n(Step::Issue, 11))
+            .chain([Step::Reorg(3)])
+            .collect();
+        run(file.path(), account, &seed, &steps);
+    }
+
     // wallet-testing-62: zips#45 settlement-3. Random sequences of issue, payment,
     // settlement on the scanned chain, a reorganization that drops payments, and reuse
     // keep every issued index below the end of the window. After every step a wallet
@@ -663,14 +690,8 @@ mod scheduled {
     #[ignore = "scheduled tier (pq-transparent-scheduled workflow): restores a wallet after every step"]
     fn a_restore_after_every_step_watches_every_issued_index() {
         let seed = SecretVec::new(vec![42; 32]);
-        let template = tempfile::NamedTempFile::new().unwrap();
-        let account = {
-            let mut db = open(template.path());
-            WalletMigrator::new().init_or_migrate(&mut db).unwrap();
-            let birthday =
-                AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
-            db.create_account("PQ", &seed, &birthday, None).unwrap().0
-        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let account = template(&file, &seed);
         let step = prop_oneof![
             4 => Just(Step::Issue),
             3 => (0usize..32).prop_map(Step::Pay),
@@ -688,7 +709,7 @@ mod scheduled {
             ..Config::default()
         })
         .run(&proptest::collection::vec(step, 1..24), |steps| {
-            run(template.path(), account, &seed, &steps);
+            run(file.path(), account, &seed, &steps);
             Ok(())
         })
         .unwrap();
