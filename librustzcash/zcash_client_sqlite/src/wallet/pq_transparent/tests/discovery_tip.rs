@@ -335,3 +335,362 @@ async fn a_sync_after_the_chain_is_scanned_settles_a_payment_read_before() {
     );
     assert_eq!(pool.discovery_end().index(), 19);
 }
+
+/// The scheduled tier of the window: model-based sequences of issue, payment, settlement,
+/// reorganization and reuse, each step followed by a seed restore into a new database
+/// (wallet-testing-62). The `pq-transparent-scheduled` workflow runs this ignored test.
+mod scheduled {
+    use super::*;
+    use crate::util::testing::FixedClock;
+    use proptest::{
+        prop_oneof,
+        strategy::{Just, Strategy},
+        test_runner::{Config, TestRunner},
+    };
+    use std::{collections::BTreeSet, path::Path};
+    use tonic::transport::Channel;
+    use zcash_client_backend::data_api::testing::TestRng;
+
+    type Db = WalletDb<Connection, LocalNetwork, FixedClock, TestRng>;
+    type Client = CompactTxStreamerClient<Channel>;
+
+    const DEPTH: u32 = PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+    /// NU8 activates at 12, so the model's chain starts there.
+    const FIRST: u32 = 12;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// The wallet issues a receiver.
+        Issue,
+        /// The next block pays one of the issued receivers, chosen by the value.
+        Pay(usize),
+        /// The chain grows by this many blocks.
+        Advance(u32),
+        /// A reorganization replaces this many blocks at the tip, and drops their payments.
+        Reorg(u32),
+    }
+
+    /// The chain the index server reports, as a fork label for each height from `FIRST`.
+    struct Chain(Vec<u8>);
+
+    impl Chain {
+        fn tip(&self) -> u32 {
+            FIRST + self.0.len() as u32 - 1
+        }
+
+        fn hash(&self, height: u32) -> [u8; 32] {
+            let label = height
+                .checked_sub(FIRST)
+                .map_or(0, |offset| self.0[offset as usize]);
+            let mut hash = [label; 32];
+            hash[..4].copy_from_slice(&height.to_le_bytes());
+            hash
+        }
+
+        fn block(&self) -> BlockId {
+            BlockId {
+                height: self.tip().into(),
+                hash: self.hash(self.tip()).to_vec(),
+            }
+        }
+    }
+
+    /// Stores blocks `from..=to` of `chain`, each naming the block below it, as the
+    /// scanner does.
+    fn scan(conn: &Connection, chain: &Chain, from: u32, to: u32) {
+        let tx = conn.unchecked_transaction().unwrap();
+        for height in from..=to {
+            tx.execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree,
+                 sapling_commitment_tree_size, orchard_commitment_tree_size,
+                 ironwood_commitment_tree_size) VALUES (?1, ?2, 0, x'00', 0, 0, 0)
+                 ON CONFLICT (height) DO UPDATE SET hash = excluded.hash",
+                params![height, chain.hash(height)],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)
+                 ON CONFLICT (height) DO UPDATE SET prev_hash = excluded.prev_hash",
+                params![height, chain.hash(height - 1)],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    fn open(path: &Path) -> Db {
+        WalletDb::for_path(path, network(), test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public)
+    }
+
+    /// Syncs at the index server's tip, provisioning each range the wallet asks for, and
+    /// returns the key pool.
+    async fn sync(
+        db: &mut Db,
+        client: &mut Client,
+        account: AccountUuid,
+        seed: &SecretVec<u8>,
+        tip: u32,
+    ) -> PqPoolState {
+        for _ in 0..1000 {
+            let range = match db.pq_transparent_refill_range(account).unwrap() {
+                Some(range) => range,
+                None => match db
+                    .sync_pq_transparent_account(client, account)
+                    .await
+                    .unwrap()
+                {
+                    PqTransparentSync::Complete(_) => {
+                        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+                        return load_pool(&db.conn, id, network().network_type()).unwrap();
+                    }
+                    PqTransparentSync::Provision(range) => range,
+                },
+            };
+            let mut signer = SeedPqSigner::new(seed, &network(), (tip + 1).into()).unwrap();
+            db.provision_pq_transparent_keys(account, &mut signer, range)
+                .unwrap();
+        }
+        panic!("discovery did not finish");
+    }
+
+    /// The end of the window of zips#45 "Window" for the payments on `chain`: one past the
+    /// highest index with a payment at least `DEPTH` blocks below the tip, plus W.
+    fn window_end(chain: &Chain, payments: &[(u32, u32)]) -> (Option<u32>, u32) {
+        let settled = payments
+            .iter()
+            .filter(|&&(_, mined)| mined + DEPTH <= chain.tip())
+            .map(|&(key, _)| key)
+            .max();
+        (settled, settled.map_or(0, |h| h + 1) + PQ_KEY_WINDOW)
+    }
+
+    /// The key index of the PQ receiver in `address`.
+    fn key_of(db: &Db, address: &str) -> u32 {
+        let address = zcash_keys::address::UnifiedAddress::decode(&network(), address).unwrap();
+        let (_, commitment) = address.pq_transparent().unwrap();
+        db.conn
+            .query_row(
+                "SELECT key_index FROM pq_transparent_keys WHERE commitment = ?1",
+                [commitment.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Runs `steps` against a wallet made from `template`. After each step a wallet
+    /// restored from the seed into a new database must watch every issued index, and find
+    /// the window that the payments on the chain give.
+    fn run(template: &Path, account: AccountUuid, seed: &SecretVec<u8>, steps: &[Step]) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut chain = Chain(vec![0xa; 9]);
+            let index = Arc::new(Mutex::new(Index {
+                tip: chain.block(),
+                info_calls: 0,
+                tip_calls: 0,
+                history_ends: vec![],
+                arrival: None,
+                payments: vec![],
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+                Server(index.clone()),
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+            ));
+            let mut client = CompactTxStreamerClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::copy(template, file.path()).unwrap();
+            let mut db = open(file.path());
+            let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+            db.update_chain_tip(chain.tip().into()).unwrap();
+            scan(&db.conn, &chain, FIRST, chain.tip());
+            sync(&mut db, &mut client, account, seed, chain.tip()).await;
+            let mut issued = BTreeSet::new();
+            // Each payment's key index, height and transaction.
+            let mut payments: Vec<(u32, u32, Vec<u8>)> = vec![];
+            let mut next_label = 0xb;
+            for step in steps {
+                match *step {
+                    Step::Issue => {
+                        let pool = sync(&mut db, &mut client, account, seed, chain.tip()).await;
+                        match db.issue_pq_transparent_receiver(account).unwrap() {
+                            IssuedReceiver::Fresh(address) => {
+                                let key = key_of(&db, &address);
+                                assert!(issued.insert(key), "key {key} was issued fresh twice");
+                                // No issued index reaches the end of the window.
+                                assert!(key < pool.discovery_end().index());
+                                let paid: Vec<u32> = payments.iter().map(|p| p.0).collect();
+                                assert!(!paid.contains(&key), "a paid key {key} was issued fresh");
+                            }
+                            IssuedReceiver::Reused(address) => {
+                                let key = key_of(&db, &address);
+                                assert!(issued.contains(&key), "key {key} was reused unissued");
+                            }
+                            IssuedReceiver::AwaitingSettlement => {}
+                            other => panic!("issuance after a complete sync: {other:?}"),
+                        }
+                    }
+                    Step::Pay(choice) => {
+                        let Some(&key) = issued.iter().nth(choice % issued.len().max(1)) else {
+                            continue;
+                        };
+                        chain.0.push(*chain.0.last().unwrap());
+                        let mined = chain.tip();
+                        let txid = index_payment(&db.conn, id, key, 1_000_000, mined.into(), false);
+                        // The index server, not the database, holds the payment.
+                        let (commitment, raw): (Vec<u8>, Vec<u8>) = db
+                            .conn
+                            .query_row(
+                                "SELECT k.commitment, t.raw FROM pq_transparent_keys k,
+                                 pq_transparent_transactions t
+                                 WHERE k.account_id = ?1 AND k.key_index = ?2 AND t.txid = ?3",
+                                params![id, key, txid.as_ref()],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .unwrap();
+                        db.conn
+                            .execute(
+                                "DELETE FROM pq_transparent_receipts WHERE txid = ?1",
+                                [txid.as_ref()],
+                            )
+                            .unwrap();
+                        db.conn
+                            .execute(
+                                "DELETE FROM pq_transparent_transactions WHERE txid = ?1",
+                                [txid.as_ref()],
+                            )
+                            .unwrap();
+                        index.lock().unwrap().payments.push((
+                            commitment,
+                            RawTransaction {
+                                data: raw.clone(),
+                                height: mined.into(),
+                            },
+                        ));
+                        payments.push((key, mined, raw));
+                        db.update_chain_tip(mined.into()).unwrap();
+                        scan(&db.conn, &chain, mined, mined);
+                    }
+                    Step::Advance(blocks) => {
+                        let from = chain.tip() + 1;
+                        let label = *chain.0.last().unwrap();
+                        chain.0.extend(std::iter::repeat_n(label, blocks as usize));
+                        db.update_chain_tip(chain.tip().into()).unwrap();
+                        scan(&db.conn, &chain, from, chain.tip());
+                    }
+                    Step::Reorg(blocks) => {
+                        let fork = chain.tip() + 1 - blocks;
+                        if fork <= FIRST {
+                            continue;
+                        }
+                        for height in fork..=chain.tip() {
+                            chain.0[(height - FIRST) as usize] = next_label;
+                        }
+                        next_label = next_label.wrapping_add(1).max(0xb);
+                        let dropped: Vec<Vec<u8>> = payments
+                            .iter()
+                            .filter(|p| p.1 >= fork)
+                            .map(|p| p.2.clone())
+                            .collect();
+                        payments.retain(|p| p.1 < fork);
+                        index
+                            .lock()
+                            .unwrap()
+                            .payments
+                            .retain(|(_, raw)| !dropped.contains(&raw.data));
+                        db.rewind_to_chain_state(
+                            ChainState::empty((fork - 1).into(), BlockHash(chain.hash(fork - 1))),
+                            Default::default(),
+                        )
+                        .unwrap();
+                        db.update_chain_tip(chain.tip().into()).unwrap();
+                        scan(&db.conn, &chain, fork, chain.tip());
+                    }
+                }
+                index.lock().unwrap().tip = chain.block();
+                let keys: Vec<(u32, u32)> = payments.iter().map(|p| (p.0, p.1)).collect();
+                let (settled, end) = window_end(&chain, &keys);
+
+                // The wallet's own window never passes the reference window.
+                let pool = sync(&mut db, &mut client, account, seed, chain.tip()).await;
+                assert!(pool.discovery_end().index() <= end);
+                assert!(issued.iter().all(|&key| key < end));
+
+                // A wallet restored from the seed into a new database, after a scan of
+                // the chain.
+                let restored_file = tempfile::NamedTempFile::new().unwrap();
+                std::fs::copy(template, restored_file.path()).unwrap();
+                let mut restored = open(restored_file.path());
+                restored.update_chain_tip(chain.tip().into()).unwrap();
+                scan(&restored.conn, &chain, FIRST, chain.tip());
+                let pool = sync(&mut restored, &mut client, account, seed, chain.tip()).await;
+                assert_eq!(pool.highest_settled().map(|i| i.index()), settled);
+                assert_eq!(
+                    pool.highest_used().map(|i| i.index()),
+                    keys.iter().map(|&(key, _)| key).max()
+                );
+                assert_eq!(pool.discovery_end().index(), end);
+                for &key in &issued {
+                    let watched: bool = restored
+                        .conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE key_index = ?1)",
+                            [key],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(watched, "the restore does not watch issued key {key}");
+                }
+            }
+        });
+    }
+
+    // wallet-testing-62: zips#45 settlement-3. Random sequences of issue, payment,
+    // settlement on the scanned chain, a reorganization that drops payments, and reuse
+    // keep every issued index below the end of the window. After every step a wallet
+    // restored from the seed into a new database watches every issued index and finds the
+    // reference window of the payments on the chain.
+    #[test]
+    #[ignore = "scheduled tier (pq-transparent-scheduled workflow): restores a wallet after every step"]
+    fn a_restore_after_every_step_watches_every_issued_index() {
+        let seed = SecretVec::new(vec![42; 32]);
+        let template = tempfile::NamedTempFile::new().unwrap();
+        let account = {
+            let mut db = open(template.path());
+            WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+            let birthday =
+                AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+            db.create_account("PQ", &seed, &birthday, None).unwrap().0
+        };
+        let step = prop_oneof![
+            4 => Just(Step::Issue),
+            3 => (0usize..32).prop_map(Step::Pay),
+            1 => (1u32..20).prop_map(Step::Advance),
+            1 => (DEPTH - 5..DEPTH + 5).prop_map(Step::Advance),
+            1 => (1u32..20).prop_map(Step::Reorg),
+        ];
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|cases| cases.parse().ok())
+            .unwrap_or(16);
+        TestRunner::new(Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        })
+        .run(&proptest::collection::vec(step, 1..24), |steps| {
+            run(template.path(), account, &seed, &steps);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
