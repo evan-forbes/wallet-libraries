@@ -298,3 +298,54 @@ fn the_window_never_passes_what_a_restore_can_see() {
     assert!(spoofed.discovery_end() <= honest.discovery_end());
     assert_eq!(honest.discovery_end().index(), PQ_KEY_WINDOW);
 }
+
+// wallet-testing-52: zips#45 settlement-2. After the payment settles, a reorganization
+// through the wallet's own truncation replaces blocks MINED + 992 to MINED + 1000. While
+// the first three replaced blocks are unscanned the payment is unsettled and the window
+// falls back; once they are scanned the payment settles again.
+#[test]
+fn a_reorganization_after_settlement_unsettles_until_the_branch_is_scanned() {
+    let top = MINED + DEPTH;
+    let fork = MINED + 992;
+    let mut wallet = Wallet::new(top);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, top);
+    assert_eq!(wallet.settlement(&tip(CHAIN_A, top)), Ok(()));
+    assert_eq!(
+        wallet.discover(&tip(CHAIN_A, top)).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+
+    // The synthetic blocks carry no note commitment trees; the truncation reads their sizes.
+    wallet
+        .db
+        .conn
+        .execute_batch(
+            "UPDATE blocks SET sapling_commitment_tree_size = 0, orchard_commitment_tree_size = 0,
+             ironwood_commitment_tree_size = 0",
+        )
+        .unwrap();
+    wallet
+        .db
+        .truncate_to_chain_state(ChainState::empty(
+            (fork - 1).into(),
+            BlockHash(hash(CHAIN_A, fork - 1)),
+        ))
+        .unwrap();
+    wallet.db.update_chain_tip(top.into()).unwrap();
+    let conn = &wallet.db.conn;
+    scan(conn, CHAIN_B, hash(CHAIN_B, fork + 2), fork + 3, top);
+    let new_tip = tip(CHAIN_B, top);
+    assert!(wallet.settlement(&new_tip).is_err());
+    assert_eq!(
+        wallet.discover(&new_tip).highest_settled(),
+        None,
+        "the settlement survived a reorganization of its descendants"
+    );
+
+    scan(conn, CHAIN_B, hash(CHAIN_A, fork - 1), fork, fork + 2);
+    assert_eq!(wallet.settlement(&new_tip), Ok(()));
+    assert_eq!(
+        wallet.discover(&new_tip).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+}
