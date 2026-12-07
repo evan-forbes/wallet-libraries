@@ -300,7 +300,7 @@ fn the_window_never_passes_what_a_restore_can_see() {
 }
 
 // wallet-testing-52: zips#45 settlement-2. After the payment settles, a reorganization
-// through the wallet's own truncation replaces blocks MINED + 992 to MINED + 1000. While
+// through the wallet's rewind replaces blocks MINED + 992 to MINED + 1000. While
 // the first three replaced blocks are unscanned the payment is unsettled and the window
 // falls back; once they are scanned the payment settles again.
 #[test]
@@ -315,7 +315,7 @@ fn a_reorganization_after_settlement_unsettles_until_the_branch_is_scanned() {
         Some(PqKeyIndex::ZERO)
     );
 
-    // The synthetic blocks carry no note commitment trees; the truncation reads their sizes.
+    // The synthetic blocks carry no note commitment trees; the rewind reads their sizes.
     wallet
         .db
         .conn
@@ -326,10 +326,10 @@ fn a_reorganization_after_settlement_unsettles_until_the_branch_is_scanned() {
         .unwrap();
     wallet
         .db
-        .truncate_to_chain_state(ChainState::empty(
-            (fork - 1).into(),
-            BlockHash(hash(CHAIN_A, fork - 1)),
-        ))
+        .rewind_to_chain_state(
+            ChainState::empty((fork - 1).into(), BlockHash(hash(CHAIN_A, fork - 1))),
+            Default::default(),
+        )
         .unwrap();
     wallet.db.update_chain_tip(top.into()).unwrap();
     let conn = &wallet.db.conn;
