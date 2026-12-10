@@ -332,8 +332,7 @@ mod tests {
         assert_ne!(high_volume.commitment(), regular.commitment());
         assert_ne!(high_volume.address(), regular.address());
 
-        let ctx =
-            transparent::pq::output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai);
+        let ctx = transparent::pq::output::SIGNING_CONTEXT;
         let message = [7u8; 32];
         let signatures = signer
             .sign(&[PqSignRequest {
