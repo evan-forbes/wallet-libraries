@@ -74,8 +74,7 @@ impl PqTransparentReceiver {
         network: NetworkType,
         key: &PqPublicKeyRecord,
     ) -> Result<Self, PqTransparentError> {
-        if key.origin.scope != zakura_pq_keys::PqKeyScope::External
-            || key.origin.network != network
+        if key.origin.scope != zakura_pq_keys::PqKeyScope::External || key.origin.network != network
         {
             return Err(PqTransparentError::KeyPolicy);
         }
