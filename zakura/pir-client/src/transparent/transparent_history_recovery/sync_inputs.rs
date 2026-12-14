@@ -224,7 +224,14 @@ impl TransparentHistoryRecovery {
         chain: &impl ChainView,
     ) -> Result<SyncTarget, RecoveryError> {
         let stored = self.store.anchor().map_err(failure)?;
-        let retained = super::publication_gate::retained_height(&self.store)?;
+        let retained = self
+            .store
+            .events()
+            .map_err(failure)?
+            .iter()
+            .map(|held| u64::from(held.event.height()))
+            .max()
+            .unwrap_or(0);
         Ok(sync_target(
             map,
             target,

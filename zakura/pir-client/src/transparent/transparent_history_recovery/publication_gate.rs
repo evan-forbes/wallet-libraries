@@ -14,6 +14,7 @@ use crate::transparent::progress::{Outcome, Progress};
 
 /// Include partial passes and unfinished walks when deciding whether a replica
 /// can continue this store. Neither has necessarily committed an anchor.
+#[cfg(feature = "sqlite")]
 pub(crate) fn retained_height(store: &impl WalletStore) -> Result<u64, RecoveryError> {
     let mut height = store.anchor().map_err(failure)?.map_or(0, |a| a.height);
     for script in store.scripts().map_err(failure)? {
