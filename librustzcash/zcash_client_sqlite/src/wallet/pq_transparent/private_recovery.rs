@@ -342,12 +342,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
 
-                let incoming_outpoints: BTreeSet<([u8; 32], u32)> = key_receives
-                    .iter()
-                    .map(|r| (r.txid, r.output_index))
-                    .collect();
-
-                // Drop receipts that were reorganized away since any previous read.
+                // Keep every incoming outpoint until the upsert checks its owner.
+                // Deleting it here could let a later key claim the same receipt.
                 let existing: Vec<([u8; 32], u32)> = conn
                     .prepare(
                         "SELECT txid, output_index FROM pq_transparent_receipts
@@ -358,7 +354,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for (txid, output_index) in existing {
-                    if !incoming_outpoints.contains(&(txid, output_index)) {
+                    if !outpoints.contains_key(&(txid, output_index)) {
                         conn.execute(
                             "DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",
                             params![txid, output_index],
@@ -842,6 +838,10 @@ mod tests {
         }
         for invalid in [
             vec![funding, funding],
+            vec![PqRecoveredReceive {
+                key_index: 1,
+                ..funding
+            }],
             vec![PqRecoveredReceive {
                 value_zat: 101,
                 ..funding
