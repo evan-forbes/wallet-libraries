@@ -91,12 +91,9 @@ mod tests {
         use zcash_protocol::value::Zatoshis;
 
         let height = 100u32.into();
-        let fields = V7Fields {
-            coinbase_bundle: Some(
-                CoinbaseBundle::new(height, Zatoshis::ZERO, vec![], vec![], None).unwrap(),
-            ),
-            ..V7Fields::default()
-        };
+        let mut fields = V7Fields::default();
+        fields.coinbase_bundle =
+            Some(CoinbaseBundle::new(height, Zatoshis::ZERO, vec![], vec![], None).unwrap());
         let coinbase = TransactionData::<Authorized>::from_parts_v7_with_pq(
             BranchId::Nu8,
             0,
