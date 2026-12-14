@@ -7,6 +7,23 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Breaking
+
+- Opening a wallet records a new migration, even when it has no experimental
+  v4 payments. Older builds that reject unknown migrations cannot reopen it.
+
+### Fixed
+
+- Convert saved requests for signed Vizor v0.0.68-internal.1 payments to
+  ZIP 374 v3 without changing the signed transaction. Keep change keys
+  reserved through the rewind window. Cancel and recreate unsigned v4 drafts.
+
+### Changed
+
+- Use Common 7.0.0 and the matching wallet backend and PCZT crates.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 - Exact Ironwood payments report a size limit when excess notes can cover the amount and fee.

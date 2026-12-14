@@ -8,13 +8,13 @@ use uuid::Uuid;
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 
-use super::pq_transparent_key_path_reset;
+use super::pq_transparent_pczt_v3;
 use crate::wallet::init::WalletMigrationError;
 
 /// Identifies the migration that adds `is_coinbase` to `pq_transparent_transactions`.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x7c4e9f1b_2a83_4d05_9e61_4b8c3f2a1d90);
 
-const DEPENDENCIES: &[Uuid] = &[pq_transparent_key_path_reset::MIGRATION_ID];
+const DEPENDENCIES: &[Uuid] = &[pq_transparent_pczt_v3::MIGRATION_ID];
 
 pub(super) struct Migration;
 
