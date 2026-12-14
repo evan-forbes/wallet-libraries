@@ -439,6 +439,7 @@ fn directory_phase<S: WalletStore>(
             }));
         commit.pending_upsert.push(PendingPages {
             dummy_queries: None,
+            kind_mismatch: false,
             id: None,
             shard_id: entry.shard_id,
             revision_digest: entry.manifest_digest.clone(),
@@ -2245,7 +2246,7 @@ fn activity_recovered_from_a_replacement_revision_advances_the_gap_limit() {
     impl GapLimit {
         fn entry(script: &[u8]) -> ScriptEntry {
             ScriptEntry {
-                script: script.to_vec(),
+                script: script.to_vec().try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: START,
             }
@@ -2282,26 +2283,29 @@ fn activity_recovered_from_a_replacement_revision_advances_the_gap_limit() {
     let (busy, first, second, third) = (script(70), script(71), script(72), script(73));
     let mut events = vec![
         (
-            ScriptBytes::new(first.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(first.clone()),
             receive(START as u32 + 10, 1),
         ),
         (
-            ScriptBytes::new(second.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(second.clone()),
             receive(START as u32 + 60, 2),
         ),
     ];
     for n in 0..4 {
         events.push((
-            ScriptBytes::new(busy.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(busy.clone()),
             receive(START as u32 + 20 + 10 * n, 10 + n),
         ));
     }
-    let revision = |revision: u32, supersedes: String, malformed: Vec<ScriptBytes>| ShardSpec {
-        revision,
-        supersedes,
-        malformed_entries: malformed,
-        ..ShardSpec::first(START, END, false, events.clone())
-    };
+    let revision =
+        |revision: u32,
+         supersedes: String,
+         malformed: Vec<zakura_pir_protocol::transparent::filter::LookupKey>| ShardSpec {
+            revision,
+            supersedes,
+            malformed_entries: malformed,
+            ..ShardSpec::first(START, END, false, events.clone())
+        };
     let dir = tempfile::tempdir().unwrap();
     let (dir_a, dir_b) = (dir.path().join("a"), dir.path().join("b"));
     let map_a = publish(
@@ -2309,7 +2313,9 @@ fn activity_recovered_from_a_replacement_revision_advances_the_gap_limit() {
         &[revision(
             0,
             String::new(),
-            vec![ScriptBytes::new(first.clone())],
+            vec![zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+                first.clone(),
+            )],
         )],
         SEAL,
         synthetic,
@@ -2447,7 +2453,7 @@ fn activity_saved_before_a_budget_stop_reaches_the_gap_limit_rule() {
     impl Extending {
         fn entry(script: &[u8]) -> ScriptEntry {
             ScriptEntry {
-                script: script.to_vec(),
+                script: script.to_vec().try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: START,
             }
@@ -2481,19 +2487,19 @@ fn activity_saved_before_a_budget_stop_reaches_the_gap_limit_rule() {
     let (first, other, broken, next) = (script(81), script(82), script(83), script(84));
     let events = vec![
         (
-            ScriptBytes::new(first.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(first.clone()),
             receive(START as u32 + 10, 1),
         ),
         (
-            ScriptBytes::new(other.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(other.clone()),
             receive(START as u32 + 30, 2),
         ),
         (
-            ScriptBytes::new(broken.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(broken.clone()),
             receive(START as u32 + 40, 3),
         ),
         (
-            ScriptBytes::new(next.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(next.clone()),
             receive(START as u32 + 70, 4),
         ),
     ];
@@ -2501,7 +2507,9 @@ fn activity_saved_before_a_budget_stop_reaches_the_gap_limit_rule() {
     let map = publish(
         &dir.path().join("service"),
         &[ShardSpec {
-            malformed_entries: vec![ScriptBytes::new(broken.clone())],
+            malformed_entries: vec![zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+                broken.clone(),
+            )],
             ..ShardSpec::first(START, END, true, events)
         }],
         SEAL,
