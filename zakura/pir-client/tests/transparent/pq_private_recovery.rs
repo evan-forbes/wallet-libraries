@@ -924,6 +924,18 @@ fn replace_segment(
     std::fs::write(root.join("shards.json"), serde_json::to_vec(&map).unwrap()).unwrap();
 }
 
+// Keep each entry internally consistent so the fixture reaches the
+// client's separate check against the watched lookup key.
+fn clear_pq_flag(events: &mut [TransparentEvent]) {
+    for event in events {
+        let TransparentEvent::Receive(event) = event else {
+            unreachable!()
+        };
+        assert!(event.pq);
+        event.pq = false;
+    }
+}
+
 #[test]
 fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
     use zakura_pir_protocol::transparent::shard::{
@@ -959,10 +971,7 @@ fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
             for entry in &mut entries {
                 fragments = fragments.max(entry.fragment_count);
                 if Some(entry.ordinal) == ordinal {
-                    let TransparentEvent::Receive(ref mut event) = entry.events[0] else {
-                        unreachable!()
-                    };
-                    event.pq = false;
+                    clear_pq_flag(&mut entry.events);
                     changed = true;
                 }
             }
@@ -985,8 +994,12 @@ fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
                 .chunks_exact_mut(4096)
                 .find(|row| row[0] != 0)
                 .unwrap();
-            assert_ne!(row[23] & 0x40, 0);
-            row[23] &= !0x40;
+            use zakura_pir_protocol::transparent::shard::records::{
+                decode_directory_row, encode_directory_row,
+            };
+            let mut entries = decode_directory_row(row, 1).unwrap();
+            clear_pq_flag(&mut entries[0].inline);
+            row.copy_from_slice(&encode_directory_row(&entries).unwrap());
             replace_segment(root.path(), &mut map, name, &bytes);
             changed = true;
         }
