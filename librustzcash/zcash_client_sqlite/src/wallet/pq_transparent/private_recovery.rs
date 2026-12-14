@@ -505,7 +505,9 @@ mod tests {
         }
     }
 
-    fn setup_private_wallet() -> (
+    fn setup_private_wallet_at(
+        birthday_height: u32,
+    ) -> (
         WalletDb<Connection, LocalNetwork, crate::util::testing::FixedClock, TestRng>,
         AccountUuid,
         SeedPqSigner<'static>,
@@ -528,7 +530,10 @@ mod tests {
         let seed_bytes = vec![0x77; 32];
         let seed: &'static SecretVec<u8> = Box::leak(Box::new(SecretVec::new(seed_bytes)));
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(BlockHeight::from_u32(NU8 - 1), BlockHash([0x99; 32])),
+            ChainState::empty(
+                BlockHeight::from_u32(birthday_height - 1),
+                BlockHash([0x99; 32]),
+            ),
             None,
         );
         let (account, _) = db
@@ -558,7 +563,7 @@ mod tests {
 
     #[test]
     fn private_recovery_handles_tip_unknown_reorg_unmatched_spend_stale_policy_and_spending() {
-        let (mut db, account, mut signer, _network) = setup_private_wallet();
+        let (mut db, account, mut signer, _network) = setup_private_wallet_at(NU8);
         let confirmations = super::one_confirmation();
 
         // Tip advanced without block hash row -> Provision first, then TipBlockUnknown.
@@ -777,8 +782,16 @@ mod tests {
 
     #[test]
     fn private_apply_checks_watch_set_and_transaction_identity_before_replacing_links() {
-        let (mut db, account, mut signer, network) = setup_private_wallet();
+        let (mut db, account, mut signer, network) = setup_private_wallet_at(NU8);
         let confirmations = super::one_confirmation();
+        let second_seed = SecretVec::new(vec![0x42; 32]);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(NU8 - 1), BlockHash([0x99; 32])),
+            None,
+        );
+        let (second, _) = db
+            .create_account("Second", &second_seed, &birthday, None)
+            .unwrap();
         seed_blocks(&mut db, NU8 - 1, 120);
         let range = PqKeyIndex::ZERO..external_discovery_end([]);
         db.provision_pq_transparent_keys(account, &mut signer, range.clone())
@@ -879,14 +892,6 @@ mod tests {
             );
         }
 
-        let second_seed = SecretVec::new(vec![0x42; 32]);
-        let birthday = AccountBirthday::from_parts(
-            ChainState::empty(BlockHeight::from_u32(NU8 - 1), BlockHash([0x99; 32])),
-            None,
-        );
-        let (second, _) = db
-            .create_account("Second", &second_seed, &birthday, None)
-            .unwrap();
         let mut second_signer = SeedPqSigner::new(&second_seed, &network, NU8.into()).unwrap();
         db.provision_pq_transparent_keys(second, &mut second_signer, range)
             .unwrap();
@@ -941,10 +946,10 @@ mod tests {
 
     #[test]
     fn contradictory_cross_key_spend_and_missing_target_hash_are_rejected_atomically() {
-        let (mut db, account, mut signer, _network) = setup_private_wallet();
+        let (mut db, account, mut signer, _network) = setup_private_wallet_at(NU8 + 1);
         let confirmations = super::one_confirmation();
 
-        // Seed blocks through 210 so a receipt at NU8 (100) is settled and opens key 1.
+        // A birthday after activation permits a spend of an earlier PQ output.
         seed_blocks(&mut db, NU8 - 1, 210);
         let PqTransparentWatchState::Provision(r0) =
             db.pq_transparent_private_watch_set(account).unwrap()
@@ -963,7 +968,7 @@ mod tests {
             txid: [0x50; 32],
             output_index: 0,
             value_zat: 10_000,
-            mined_height: NU8,
+            mined_height: NU8 + 1,
             coinbase: false,
         };
         assert!(matches!(
