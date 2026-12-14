@@ -104,7 +104,7 @@ pub(super) fn read<'a>(
 #[test]
 fn input_counts_match_common_at_the_index_limit() {
     for count in [65_536u32, 65_537] {
-        let mut bytes = vec![0xfe];
+        let mut bytes = alloc::vec![0xfe];
         bytes.extend(count.to_le_bytes());
         bytes.resize(bytes.len() + 40 * count as usize, 0);
         let result = input_count(&mut Reader::new(&bytes), "inputs");
