@@ -119,6 +119,7 @@ pub fn commit(
 pub fn pending(script_tag: u8, revision: &str) -> PendingPages {
     PendingPages {
         dummy_queries: None,
+        kind_mismatch: false,
         id: None,
         shard_id: 1,
         revision_digest: revision.into(),
@@ -463,7 +464,7 @@ fn required_from_is_never_raised_and_the_set_is_bound_once<S: WalletStore>(make:
     store.bind_set(&identity()).unwrap();
     let added = store
         .add_scripts(&[ScriptEntry {
-            script: script(1),
+            script: script(1).try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Derived,
             required_from: 100,
         }])
@@ -472,12 +473,12 @@ fn required_from_is_never_raised_and_the_set_is_bound_once<S: WalletStore>(make:
     let added = store
         .add_scripts(&[
             ScriptEntry {
-                script: script(1),
+                script: script(1).try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: 500,
             },
             ScriptEntry {
-                script: script(2),
+                script: script(2).try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Imported,
                 required_from: 0,
             },
@@ -485,9 +486,15 @@ fn required_from_is_never_raised_and_the_set_is_bound_once<S: WalletStore>(make:
         .unwrap();
     assert_eq!(added, 1, "only the new script counts");
     let scripts = store.scripts().unwrap();
-    let one = scripts.iter().find(|e| e.script == script(1)).unwrap();
+    let one = scripts
+        .iter()
+        .find(|e| e.script.as_slice() == script(1))
+        .unwrap();
     assert_eq!(one.required_from, 100, "never raised");
-    let two = scripts.iter().find(|e| e.script == script(2)).unwrap();
+    let two = scripts
+        .iter()
+        .find(|e| e.script.as_slice() == script(2))
+        .unwrap();
     assert_eq!(two.origin, ScriptOrigin::Imported);
 
     // The same lineage with a new geometry continues; another chain does not.

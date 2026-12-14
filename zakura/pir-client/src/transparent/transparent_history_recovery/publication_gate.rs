@@ -12,6 +12,26 @@ use crate::transparent::catalog;
 use crate::transparent::error::{RecoveryError, failure};
 use crate::transparent::progress::{Outcome, Progress};
 
+/// Include partial passes and unfinished walks when deciding whether a replica
+/// can continue this store. Neither has necessarily committed an anchor.
+pub(crate) fn retained_height(store: &impl WalletStore) -> Result<u64, RecoveryError> {
+    let mut height = store.anchor().map_err(failure)?.map_or(0, |a| a.height);
+    for script in store.scripts().map_err(failure)? {
+        for range in store.coverage(&script.script).map_err(failure)? {
+            height = height.max(range.end_height);
+        }
+    }
+    for item in store.pending().map_err(failure)? {
+        if let Some(target) = item.target_anchor {
+            height = height.max(target.height);
+        }
+    }
+    for event in store.events().map_err(failure)? {
+        height = height.max(u64::from(event.event.height()));
+    }
+    Ok(height)
+}
+
 impl TransparentHistoryRecovery {
     /// The set check the sync would make when binding, made before it so that a
     /// changed publication restarts the store rather than stopping the sync.
