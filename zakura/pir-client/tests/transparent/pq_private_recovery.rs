@@ -648,7 +648,8 @@ fn sync_pass(
 fn advancing_and_shorter_wallet_tips_reconcile_a_tail_before_the_birthday() {
     for (start, mined) in [(90, 115), (90, 133), (0, 115)] {
         let (file, mut db, account, key) = private_wallet(130);
-        let mut store = SqliteStore::open_in_memory().unwrap();
+        let store_file = tempfile::NamedTempFile::new().unwrap();
+        let mut store = SqliteStore::open(store_file.path()).unwrap();
         let mut server = Server::start();
         let mut publish_tail = |end: u64| {
             let root = tempfile::tempdir().unwrap();
@@ -708,22 +709,29 @@ fn advancing_and_shorter_wallet_tips_reconcile_a_tail_before_the_birthday() {
             UPDATE scan_queue SET block_range_end = 132 WHERE block_range_end > 132;",
         )
         .unwrap();
-        if start == 0 {
-            // Pause after rollback so the next completed pass cannot hide a bad anchor.
-            let partial = sync_pass(&mut db, account, &mut store, &url, 1).unwrap();
-            assert!(
-                matches!(partial, PqPirSyncOutcome::More { .. }),
-                "{partial:?}"
-            );
-            let anchor = store.anchor().unwrap().unwrap();
-            assert_eq!(anchor.height, 0);
-            assert_eq!(anchor.hash, synthetic(0).to_display_hex());
-        }
+        // A single pass can commit the new tip immediately after rollback.
+        // Capture the intermediate anchor in the same transaction as the rewind.
+        let audit = rusqlite::Connection::open(store_file.path()).unwrap();
+        audit.execute_batch(
+            "CREATE TABLE rewinds (height INTEGER, hash TEXT);
+             CREATE TRIGGER capture_rewind AFTER UPDATE OF value ON wallet_meta
+             WHEN NEW.key = 'anchor' AND json_extract(NEW.value, '$.height') < json_extract(OLD.value, '$.height')
+             BEGIN
+                 INSERT INTO rewinds VALUES(json_extract(NEW.value, '$.height'), json_extract(NEW.value, '$.hash'));
+             END;",
+        ).unwrap();
         let result = sync_pass(&mut db, account, &mut store, &url, 256).unwrap();
         assert!(
             matches!(result, PqPirSyncOutcome::Complete(_)),
             "{result:?}"
         );
+        let rewind: (u64, String) = audit
+            .query_one("SELECT height, hash FROM rewinds", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let expected = start.saturating_sub(1);
+        assert_eq!(rewind, (expected, synthetic(expected).to_display_hex()));
         assert_eq!(store.anchor().unwrap().unwrap().height, 131);
         assert_eq!(store.events().unwrap().len(), usize::from(mined == 115));
     }
