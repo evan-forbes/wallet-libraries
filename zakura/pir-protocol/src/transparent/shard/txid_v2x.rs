@@ -43,7 +43,7 @@ pub struct DisplayInput {
     pub prevout_index: u32,
     /// The resolved value of the output this input spends.
     pub value: u64,
-    /// The resolved raw locking script of the output this input spends.
+    /// The spent output's legacy locking script or canonical PQ table key.
     pub script: Vec<u8>,
 }
 
@@ -139,6 +139,17 @@ impl TransparentDisplayRecordV2x {
             .ok_or_else(|| bad("PQ output count"))
     }
 
+    /// Decode a spent key. Empty legacy scripts have no lookup key.
+    pub fn input_key(&self, index: usize) -> Result<Option<LookupKey>, Error> {
+        let input = self.inputs.get(index).ok_or_else(|| bad("input index"))?;
+        if input.script.is_empty() {
+            return Ok(None);
+        }
+        LookupKey::from_table_key(&input.script)
+            .map(Some)
+            .ok_or_else(|| bad("invalid input key"))
+    }
+
     /// Reconstruct the typed output without inferring its kind from its bytes.
     pub fn output_key(&self, index: usize) -> Result<LookupKey, Error> {
         let output = self
@@ -192,6 +203,11 @@ impl TransparentDisplayRecordV2x {
                 .checked_add(input.value)
                 .filter(|v| *v <= MAX_MONEY)
                 .ok_or_else(|| bad("input value total"))?;
+            if input.script.first() == Some(&0x6a)
+                && LookupKey::from_table_key(&input.script).is_none()
+            {
+                return Err(bad("invalid PQ input key"));
+            }
             if input.script.len() > MAX_INPUT_SCRIPT_BYTES {
                 return Err(bad("input script length"));
             }
@@ -203,24 +219,29 @@ impl TransparentDisplayRecordV2x {
                 return Err(bad("duplicate input outpoint"));
             }
         }
-        if let FeeState::Exact(fee) = self.record.metadata.fee {
-            let outputs: u64 = self.record.outputs.iter().map(|o| o.value).sum();
-            let required = outputs + fee + self.nsm_burn;
-            if required > MAX_MONEY
-                || (!self.record.metadata.has_shielded_components && required != total)
-            {
-                return Err(bad(
-                    "input values contradict the transparent fee and NSM burn",
-                ));
-            }
+        let outputs: u64 = self.record.outputs.iter().map(|o| o.value).sum();
+        let fee = match self.record.metadata.fee {
+            FeeState::Exact(fee) => fee,
+            FeeState::Unknown | FeeState::NotApplicable => 0,
+        };
+        let required = outputs + fee + self.nsm_burn;
+        if required > MAX_MONEY {
+            return Err(bad("outputs, fee and NSM burn exceed MAX_MONEY"));
+        }
+        if matches!(self.record.metadata.fee, FeeState::Exact(_))
+            && !self.record.metadata.has_shielded_components
+            && required != total
+        {
+            return Err(bad(
+                "input values contradict the transparent fee and NSM burn",
+            ));
         }
         Ok(())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut out = self.record.encode()?;
+        let mut out = self.record.encode_prefix(VERSION)?;
         self.validate_extension(out.len())?;
-        out[0] = VERSION;
         encode_varint(self.nsm_burn, &mut out);
         encode_varint(self.pq_output_formats.len() as u64, &mut out);
         out.extend_from_slice(&self.pq_output_formats);
@@ -238,34 +259,10 @@ impl TransparentDisplayRecordV2x {
         if bytes.len() > MAX_RECORD_BYTES || bytes.first() != Some(&VERSION) {
             return Err(bad("version or size"));
         }
-        // The v1 decoder needs the exact end of the output list, so walk the
-        // shared prefix first. Every count and length is bounded by the bytes
-        // that remain before anything is allocated.
-        let mut at = 2;
-        let flags = *bytes.get(1).ok_or_else(|| bad("truncated"))?;
-        let inputs = read_var(bytes, &mut at, u64::from(u32::MAX))? as usize;
-        if flags & 8 != 0 {
-            read_var(bytes, &mut at, MAX_MONEY)?;
-        }
-        let outputs = read_var(
-            bytes,
-            &mut at,
-            crate::transparent::shard::txid_v1::MAX_OUTPUTS as u64,
-        )? as usize;
-        if outputs > bytes.len().saturating_sub(at) / 2 {
-            return Err(bad("truncated output list"));
-        }
-        for _ in 0..outputs {
-            read_var(bytes, &mut at, MAX_MONEY)?;
-            let len = read_var(bytes, &mut at, 2_000_000)? as usize;
-            at = at
-                .checked_add(len)
-                .filter(|end| *end <= bytes.len())
-                .ok_or_else(|| bad("truncated script"))?;
-        }
-        let mut prefix = bytes[..at].to_vec();
-        prefix[0] = 1;
-        let record = TransparentDisplayRecord::decode(txid, &prefix)?;
+        let (record, mut at) = TransparentDisplayRecord::decode_prefix(txid, bytes)?;
+        let prefix = at;
+        let inputs = record.metadata.transparent_input_count as usize;
+        let outputs = record.outputs.len();
         let nsm_burn = read_var(bytes, &mut at, MAX_MONEY)?;
         let count = read_var(bytes, &mut at, outputs as u64)? as usize;
         let pq_output_formats = bytes
@@ -312,9 +309,7 @@ impl TransparentDisplayRecordV2x {
             nsm_burn,
             pq_output_formats,
         };
-        if decoded.encode()? != bytes {
-            return Err(bad("noncanonical record"));
-        }
+        decoded.validate_extension(prefix)?;
         Ok(decoded)
     }
 }
@@ -403,6 +398,11 @@ mod tests {
             inputs: vec![],
         };
         assert_eq!(round_trip(&r).len(), r.v1().encode().unwrap().len() + 2);
+        let mut limit = r.clone();
+        limit.nsm_burn = MAX_MONEY - limit.record.outputs[0].value;
+        round_trip(&limit);
+        limit.nsm_burn += 1;
+        assert!(limit.encode().is_err());
         let mut listed = r.clone();
         listed.inputs.push(input(1, 0, 0));
         assert!(listed.encode().is_err());
@@ -422,6 +422,23 @@ mod tests {
         // Outputs plus fee exceeding inputs without shielded components is still refused.
         r.record.metadata.fee = FeeState::Exact(301);
         assert!(r.encode().is_err());
+    }
+
+    #[test]
+    fn spent_keys_use_the_canonical_input_encoding() {
+        let mut record = spend(vec![input(1, 5, 33), input(2, 5, 0)], vec![]);
+        assert_eq!(
+            record.input_key(0).unwrap(),
+            Some(LookupKey::legacy(vec![0x76; 33]))
+        );
+        assert_eq!(record.input_key(1).unwrap(), None);
+        let pq = LookupKey::pq(0, 1, [7; 32]);
+        record.inputs[1].script = pq.to_table_key().unwrap().into_owned();
+        round_trip(&record);
+        assert_eq!(record.input_key(1).unwrap(), Some(pq));
+        record.inputs[1].script.pop();
+        assert!(record.input_key(1).is_err());
+        assert!(record.encode().is_err());
     }
 
     #[test]
@@ -456,6 +473,10 @@ mod tests {
         round_trip(&r);
         r.record.metadata.fee = FeeState::Unknown;
         round_trip(&r);
+        r.nsm_burn = MAX_MONEY - r.record.outputs[0].value;
+        round_trip(&r);
+        r.nsm_burn += 1;
+        assert!(r.encode().is_err());
     }
 
     #[test]

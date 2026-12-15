@@ -107,7 +107,7 @@ impl SetIdentity {
 }
 
 /// The chain block a wallet has accepted as the end of its coverage.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Anchor {
     pub height: u64,
     /// Display hex.
@@ -464,6 +464,16 @@ pub trait WalletStore {
 
     /// Every kept event in canonical order.
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError>;
+    /// Highest retained event height, or zero for an empty store.
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .events()?
+            .iter()
+            .map(|e| u64::from(e.event.height()))
+            .max()
+            .unwrap_or(0))
+    }
+
     /// The ledger replayed from `events`.
     fn ledger(&self) -> Result<Ledger, StoreError> {
         let mut events: Vec<(Vec<u8>, TransparentEvent)> = self
@@ -573,6 +583,9 @@ impl<T: WalletStore + ?Sized> WalletStore for Box<T> {
     }
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError> {
         (**self).events()
+    }
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        (**self).highest_event_height()
     }
     fn commit_shard(&mut self, commit: ShardCommit) -> Result<u64, StoreError> {
         (**self).commit_shard(commit)

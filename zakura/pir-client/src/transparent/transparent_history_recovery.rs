@@ -9,7 +9,7 @@ mod commit_builder;
 mod normalize;
 mod page_completion;
 mod preflight;
-pub(crate) mod publication_gate;
+mod publication_gate;
 mod receipt;
 pub(crate) mod sync_inputs;
 #[cfg(test)]

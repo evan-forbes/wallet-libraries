@@ -350,21 +350,20 @@ impl Walker<'_> {
         // carries the wrong kind. Drain that same round before counting it.
         let key = LookupKey::from_table_key(script)
             .ok_or_else(|| SyncError::Invalid("malformed watched lookup key".into()))?;
-        let link = link.and_then(|()| {
-            if head.link.previous().is_none()
-                && head.events.iter().any(|e| e.is_pq() != key.is_pq())
+        let (error, link_query) = match link {
+            Err(error) => (error, self.owed_link_query(store, script, head, cursor)?),
+            Ok(())
+                if head.link.previous().is_none()
+                    && head.events.iter().any(|e| e.is_pq() != key.is_pq()) =>
             {
-                Err(SyncError::Content(
-                    "page head event kind mismatches watched key".into(),
-                ))
-            } else {
-                Ok(())
+                // The validated terminal link never schedules another head.
+                (
+                    SyncError::Content("page head event kind mismatches watched key".into()),
+                    0,
+                )
             }
-        });
-        let Err(error) = link else {
-            return Ok(());
+            Ok(()) => return Ok(()),
         };
-        let link_query = self.owed_link_query(store, script, head, cursor)?;
         Err(Failure {
             error,
             child: cursor.child,

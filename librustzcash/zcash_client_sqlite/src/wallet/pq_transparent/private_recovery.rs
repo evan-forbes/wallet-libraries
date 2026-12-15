@@ -931,17 +931,24 @@ mod tests {
             .unwrap();
         assert_eq!(state, (true, 110, 2));
 
-        db.apply_transparent_policy(Public).unwrap();
-        db.set_transparent_ledger_mode(Public);
-        db.forget_transparent_ledger().unwrap();
-        let remaining: u32 = db.conn.query_row(
+        #[cfg(feature = "transparent-inputs")]
+        {
+            db.apply_transparent_policy(Public).unwrap();
+            db.set_transparent_ledger_mode(Public);
+            let forgotten = db.forget_transparent_ledger().unwrap();
+            assert_eq!(forgotten.outputs, 2);
+            assert_eq!(forgotten.spends, 1);
+            assert!(!forgotten.removed_nothing());
+            assert!(db.forget_transparent_ledger().unwrap().removed_nothing());
+            let remaining: u32 = db.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM pq_transparent_transactions)
                   + (SELECT COUNT(*) FROM pq_transparent_receipts)
                   + (SELECT COUNT(*) FROM pq_transparent_keys WHERE scanned_height IS NOT NULL OR scanned_privately=1)",
             [], |r| r.get(0),
         ).unwrap();
-        assert_eq!(remaining, 0);
-        assert!(db.has_pq_transparent_keys(account).unwrap());
+            assert_eq!(remaining, 0);
+            assert!(db.has_pq_transparent_keys(account).unwrap());
+        }
     }
 
     #[test]

@@ -718,12 +718,7 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
         );
     }
     check_target_hash(map, target_anchor)?;
-    let retained = store
-        .events()?
-        .iter()
-        .map(|e| event_height(&e.event))
-        .max()
-        .unwrap_or(0);
+    let retained = store.highest_event_height()?;
     if let Some(a) = store.anchor()? {
         if a.height > target_anchor.height
             && chain.is_accepted(a.height, &a.hash) == Acceptance::Accepted
@@ -1052,14 +1047,21 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
         // Pending page work first: it is already located, and finishing it
         // is the cheapest coverage available.
         let pending = store.pending()?;
-        let mut by_revision: BTreeMap<(u64, String), Vec<PendingPages>> = BTreeMap::new();
+        // Each walk clipped earlier fragments at its own target. Resume it
+        // there before planning the suffix, even for scripts in the same shard.
+        let mut by_revision = BTreeMap::<_, Vec<PendingPages>>::new();
         for item in pending {
+            let target = if item.dummy_queries.is_some() || item.kind_mismatch {
+                target_anchor
+            } else {
+                item.target_anchor.as_ref().unwrap_or(target_anchor)
+            };
             by_revision
-                .entry((item.shard_id, item.revision_digest.clone()))
+                .entry((item.shard_id, item.revision_digest.clone(), target.clone()))
                 .or_default()
                 .push(item);
         }
-        for ((shard_id, digest), mut items) in by_revision {
+        for ((shard_id, digest, walk_target), mut items) in by_revision {
             // An entry that failed earlier in this sync, or too often, is
             // not walked again; one still owing dummies sends them.
             let mut kept = Vec::with_capacity(items.len());
@@ -1087,14 +1089,6 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
                 // the ordinary planning re-derives the range.
                 continue;
             }
-            // Earlier commits in this walk clipped events above the original
-            // target. Finish there, then let normal gap planning cover the suffix.
-            let walk_target = items
-                .iter()
-                .filter(|p| p.dummy_queries.is_none() && !p.kind_mismatch)
-                .filter_map(|p| p.target_anchor.as_ref())
-                .min_by_key(|a| a.height)
-                .unwrap_or(target_anchor);
             let entry = entry.clone();
             let previous_digest = previous_digest_of(&active, shard_id);
             let outcome = with_refusals(
@@ -1117,7 +1111,7 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
                         transport,
                         charges,
                         limits,
-                        walk_target,
+                        &walk_target,
                         chain,
                         &mut failures,
                     )

@@ -670,6 +670,17 @@ impl WalletStore for SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(io)
     }
 
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT MAX(COALESCE((SELECT MAX(height) FROM receives), 0),
+                        COALESCE((SELECT MAX(height) FROM spends), 0))",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io)
+    }
+
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError> {
         let mut events = Vec::new();
         let mut receives = self

@@ -43,11 +43,29 @@ use crate::transparent::engine::{
 };
 use crate::transparent::error::{RecoveryError, ensure_valid, failure};
 use crate::transparent::transparent_history_recovery::{
-    SCHEMA, check_publication_limits,
-    publication_gate::retained_height,
-    refuse_parent_filters, service_geometry,
+    SCHEMA, check_publication_limits, refuse_parent_filters, service_geometry,
     sync_inputs::{FloorAcceptingChain, RecordingFilterSource, sync_target},
 };
+
+/// Include partial passes and unfinished walks when deciding whether a replica
+/// can continue this store. Neither has necessarily committed an anchor.
+fn retained_height(store: &impl WalletStore) -> Result<u64, RecoveryError> {
+    let mut height = store.anchor().map_err(failure)?.map_or(0, |a| a.height);
+    for script in store.scripts().map_err(failure)? {
+        for range in store.coverage(&script.script).map_err(failure)? {
+            height = height.max(range.end_height);
+        }
+    }
+    for item in store.pending().map_err(failure)? {
+        if item.dummy_queries.is_some() || item.kind_mismatch {
+            continue;
+        }
+        if let Some(target) = item.target_anchor {
+            height = height.max(target.height);
+        }
+    }
+    Ok(height.max(store.highest_event_height().map_err(failure)?))
+}
 
 /// Source identity configured independently of the publication.
 #[derive(Clone, Copy, Debug)]
@@ -341,7 +359,11 @@ where
         }
         let ancestor = ancestor.unwrap_or_else(|| Anchor {
             height: map.start_height.saturating_sub(1),
-            hash: map.shards[0].parent_block_hash.clone(),
+            hash: if map.start_height == 0 {
+                map.genesis_hash.clone()
+            } else {
+                map.shards[0].parent_block_hash.clone()
+            },
         });
         store
             .rollback_above(&ancestor, "shorter wallet chain")
@@ -390,12 +412,18 @@ where
         ) {
             Ok(report) => report,
             Err(err @ (SyncError::MapDiverged(_) | SyncError::SealedRewrite { .. })) => {
+                let refreshed: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
+                if refreshed.recut_epoch() < epoch {
+                    return behind(store);
+                }
                 return Ok(PqPirSyncOutcome::ResetRequired {
                     reason: err.to_string(),
                 });
             }
             Err(SyncError::AnchorRegressed { .. }) => return behind(store),
             Err(err @ (SyncError::Overloaded { .. } | SyncError::StaleRevision { .. })) => {
+                // A continuation cannot change the validated map's re-cut epoch.
+                store.record_pq_epoch(map.recut_epoch()).map_err(failure)?;
                 return Ok(PqPirSyncOutcome::More {
                     covered_through: durable_coverage(store)?,
                     queries: None,
@@ -417,6 +445,11 @@ where
     };
     let covered = (report.covered_through > 0).then_some(report.covered_through);
     let synced: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
+    let publication_end = synced
+        .shards
+        .last()
+        .ok_or_else(|| RecoveryError::Invalid("publication has no shards".into()))?
+        .end_height;
     check_publication_limits(&synced, floor, limits.shards)?;
     if !matches!(
         report.completion,
@@ -497,7 +530,7 @@ where
             return Ok(PqPirSyncOutcome::Wait {
                 covered_through: covered,
                 reason: PqPirWaitReason::PublicationBehind {
-                    publication_end: last.end_height,
+                    publication_end,
                     wallet_tip: watch_set.target.height,
                 },
             });
@@ -526,7 +559,7 @@ where
         return Ok(PqPirSyncOutcome::Wait {
             covered_through: covered,
             reason: PqPirWaitReason::PublicationBehind {
-                publication_end: last.end_height,
+                publication_end,
                 wallet_tip: watch_set.target.height,
             },
         });

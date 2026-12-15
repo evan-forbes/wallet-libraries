@@ -310,6 +310,7 @@ fn rollback_removes_only_the_suffix<S: WalletStore>(make: &impl Fn() -> S) {
         .unwrap();
     assert_eq!(store.pending().unwrap().len(), 1);
     assert_eq!(store.ledger().unwrap().confirmed_balance(), 3_000);
+    assert_eq!(store.highest_event_height().unwrap(), 220);
 
     store
         .rollback_above(
@@ -322,6 +323,7 @@ fn rollback_removes_only_the_suffix<S: WalletStore>(make: &impl Fn() -> S) {
         .unwrap();
     let events = store.events().unwrap();
     assert_eq!(events.len(), 2, "the spend above the cut is gone");
+    assert_eq!(store.highest_event_height().unwrap(), 150);
     assert_eq!(store.ledger().unwrap().confirmed_balance(), 8_000);
     for tag in [1u8, 2] {
         let ranges = store.coverage(&script(tag)).unwrap();

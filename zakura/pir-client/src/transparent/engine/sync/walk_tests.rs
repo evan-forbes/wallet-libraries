@@ -1087,6 +1087,48 @@ fn a_bad_link_on_the_only_run_in_page_shard_zero_owes_no_query() {
     assert!(bad.requests.iter().all(|request| request.child == 0));
 }
 
+#[test]
+fn wrong_kind_on_a_terminal_head_in_a_later_child_owes_no_link_query() {
+    let victim = script(500);
+    let mut blocks = blocks();
+    blocks.push((
+        1082,
+        (0..8)
+            .map(|n| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(victim.clone()),
+                    receive(1082, 910_000 + n),
+                )
+            })
+            .collect(),
+    ));
+    let directories = build(&blocks);
+    let directory = directories.last().unwrap();
+    let manifest = manifest_of(directory);
+    let ((child, row), head, bytes) = rewritten_head(directory, &victim, |mut entry| {
+        for event in &mut entry.events {
+            let TransparentEvent::Receive(receive) = event else {
+                unreachable!()
+            };
+            receive.pq = true;
+        }
+        entry
+    });
+    assert!(child > 0);
+    assert_eq!(head.link.previous(), None);
+    let mut store = MemoryStore::new();
+    let owed = directory_phase(&mut store, directory, &manifest, &[victim]);
+    let mut transport = Direct::new(directory);
+    transport
+        .rewritten
+        .insert((child.into(), row.into()), vec![bytes]);
+    assert_eq!(
+        walk_failing(&mut store, &manifest, &owed, &mut transport).len(),
+        1
+    );
+    assert_eq!(transport.requests.len(), head.fragment_count as usize);
+}
+
 /// A bad link on the oldest run, which its chain promised no older run:
 /// the honest walk sends the rest of that run and no head after it, so
 /// the failed walk owes only the rest, as dummies.

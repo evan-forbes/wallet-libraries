@@ -646,7 +646,7 @@ fn sync_pass(
 
 #[test]
 fn advancing_and_shorter_wallet_tips_reconcile_a_tail_before_the_birthday() {
-    for mined in [115, 133] {
+    for (start, mined) in [(90, 115), (90, 133), (0, 115)] {
         let (file, mut db, account, key) = private_wallet(130);
         let mut store = SqliteStore::open_in_memory().unwrap();
         let mut server = Server::start();
@@ -659,7 +659,7 @@ fn advancing_and_shorter_wallet_tips_reconcile_a_tail_before_the_birthday() {
             };
             publish_for_network(
                 root.path(),
-                &[ShardSpec::first(90, end, false, events)],
+                &[ShardSpec::first(start, end, false, events)],
                 SEAL,
                 synthetic,
                 vec![],

@@ -166,6 +166,17 @@ impl WalletStore for MemoryStore {
             .collect())
     }
 
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .state
+            .receives
+            .values()
+            .chain(self.state.spends.values())
+            .map(|e| Self::height_of(&e.event))
+            .max()
+            .unwrap_or(0))
+    }
+
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError> {
         let mut events: Vec<StoredEvent> = self
             .state

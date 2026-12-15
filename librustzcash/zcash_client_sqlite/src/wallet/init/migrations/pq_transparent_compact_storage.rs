@@ -49,8 +49,7 @@ impl RusqliteMigration for Migration {
         // body cannot establish whether the wallet must enforce coinbase maturity.
         let mut select = conn.prepare("SELECT txid, raw FROM pq_transparent_transactions")?;
         let mut rows = select.query([])?;
-        let mut update =
-            conn.prepare("UPDATE pq_transparent_transactions SET is_coinbase = 1 WHERE txid = ?1")?;
+        let mut coinbases = Vec::new();
         while let Some(row) = rows.next()? {
             let txid: [u8; 32] = row.get(0)?;
             let raw: Vec<u8> = row.get(1)?;
@@ -66,8 +65,15 @@ impl RusqliteMigration for Migration {
                 ));
             }
             if tx.is_coinbase() {
-                update.execute([txid])?;
+                coinbases.push(txid);
             }
+        }
+        drop(rows);
+        drop(select);
+        let mut update =
+            conn.prepare("UPDATE pq_transparent_transactions SET is_coinbase = 1 WHERE txid = ?1")?;
+        for txid in coinbases {
+            update.execute([txid])?;
         }
         Ok(())
     }
