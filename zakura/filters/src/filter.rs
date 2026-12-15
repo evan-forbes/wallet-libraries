@@ -73,6 +73,9 @@ impl<'a, W: Write> GcsFilterWriter<'a, W> {
             .ok_or_else(|| invalid("GCS hash range overflows"))?;
         let filter = GcsFilter::new(k0, k1, p);
         let mut mapped = Vec::new();
+        mapped
+            .try_reserve_exact(count)
+            .map_err(|_| invalid("cannot reserve space for GCS elements"))?;
         let mut previous = &[][..];
         for element in elements {
             if element <= previous || mapped.len() >= count {
