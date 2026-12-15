@@ -207,7 +207,12 @@ pub fn publish_for_network(
             shard_id,
             start_height: spec.start,
             end_height: spec.end,
-            parent_block_hash: hash(spec.start - 1).to_display_hex(),
+            parent_block_hash: spec
+                .start
+                .checked_sub(1)
+                .map(&hash)
+                .unwrap_or_else(|| BlockHash::from_internal_bytes([0; 32]))
+                .to_display_hex(),
             terminal_block_hash: hash(spec.end).to_display_hex(),
             tag_salt_counter: built.tag_salt_counter,
             parent_manifest_digest: parent_digest.clone(),

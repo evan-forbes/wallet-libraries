@@ -708,6 +708,17 @@ fn advancing_and_shorter_wallet_tips_reconcile_a_tail_before_the_birthday() {
             UPDATE scan_queue SET block_range_end = 132 WHERE block_range_end > 132;",
         )
         .unwrap();
+        if start == 0 {
+            // Pause after rollback so the next completed pass cannot hide a bad anchor.
+            let partial = sync_pass(&mut db, account, &mut store, &url, 1).unwrap();
+            assert!(
+                matches!(partial, PqPirSyncOutcome::More { .. }),
+                "{partial:?}"
+            );
+            let anchor = store.anchor().unwrap().unwrap();
+            assert_eq!(anchor.height, 0);
+            assert_eq!(anchor.hash, synthetic(0).to_display_hex());
+        }
         let result = sync_pass(&mut db, account, &mut store, &url, 256).unwrap();
         assert!(
             matches!(result, PqPirSyncOutcome::Complete(_)),
